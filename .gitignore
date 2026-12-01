@@ -1,3 +1,9 @@
 # Python 运行缓存
 __pycache__/
 *.pyc
+
+# 生成的报告副本
+output/
+
+# 计算模板（本地自用，不提交）
+templates/

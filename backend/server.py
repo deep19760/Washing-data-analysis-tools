@@ -3,16 +3,20 @@
 import os
 import json
 import base64
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
 
+import auth
 from parser import parse_file, js_round
 from efficiency import detect_nodes, calc_params
 from program_check import parse_program_check, detect_program_check, calc_program_check_params
+from report import build_preview, generate_report
 
 PORT = int(os.environ.get('PORT', 3000))
 HOST = os.environ.get('HOST', '127.0.0.1')
 MAX_BODY = 20 * 1024 * 1024
+MAX_BODY_BATCH = 200 * 1024 * 1024   # 压缩包批量上传上限
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FRONTEND_DIR = os.path.normpath(os.path.join(HERE, '..', 'frontend'))
@@ -183,10 +187,39 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def do_GET(self):
-        path = urlparse(self.path).path
-        if path == '/':
-            path = '/index.html'
+    # ---------- 会话 ----------
+
+    def _session_token(self):
+        raw = self.headers.get('Cookie')
+        if not raw:
+            return None
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+            morsel = jar.get(auth.COOKIE_NAME)
+            return morsel.value if morsel else None
+        except Exception:
+            return None
+
+    def _logged_in(self):
+        return auth.valid_session(self._session_token())
+
+    def _redirect(self, location):
+        self.send_response(302)
+        self.send_header('Location', location)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def _send_cookie_json(self, code, obj, cookie):
+        data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Set-Cookie', cookie)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _serve_frontend(self, path):
         fp = os.path.normpath(os.path.join(FRONTEND_DIR, path.lstrip('/')))
         # 仅允许 frontend 目录内的文件，防目录穿越
         if not fp.startswith(FRONTEND_DIR):
@@ -210,18 +243,77 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == '/login':
+            if self._logged_in():
+                self._redirect('/')
+            else:
+                self._serve_frontend('/login.html')
+            return
+        if not self._logged_in():
+            self._redirect('/login')
+            return
+        if path == '/':
+            path = '/index.html'
+        self._serve_frontend(path)
+
+    def _handle_auth(self, path):
+        length = int(self.headers.get('Content-Length', 0))
+        raw = self.rfile.read(length) if length > 0 else b'{}'
+        try:
+            body = json.loads(raw.decode('utf-8') or '{}')
+        except Exception:
+            body = {}
+        clear = '%s=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax' % auth.COOKIE_NAME
+        if path == '/logout':
+            auth.destroy_session(self._session_token())
+            self._send_cookie_json(200, {'ok': True}, clear)
+            return
+        if auth.check_credentials(body.get('username'), body.get('password')):
+            token = auth.create_session()
+            cookie = '%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax' % (
+                auth.COOKIE_NAME, token, auth.SESSION_TTL)
+            self._send_cookie_json(200, {'ok': True}, cookie)
+        else:
+            self._send_cookie_json(401, {'ok': False, 'error': '用户名或密码错误'}, clear)
+
     def do_POST(self):
-        if self.path != '/analyze':
+        path = urlparse(self.path).path
+        if path in ('/login', '/logout'):
+            self._handle_auth(path)
+            return
+        if path not in ('/analyze', '/batch/preview', '/batch/report'):
             self.send_error(404)
             return
+        if not self._logged_in():
+            self._send_json(401, {'error': '登录已过期，请重新登录', 'needLogin': True})
+            return
+        limit = MAX_BODY if path == '/analyze' else MAX_BODY_BATCH
         length = int(self.headers.get('Content-Length', 0))
-        if length > MAX_BODY:
-            self._send_json(413, {'error': '文件过大，上限 20MB'})
+        if length > limit:
+            self._send_json(413, {'error': '文件过大，上限 %dMB' % (limit // 1024 // 1024)})
             return
         raw = self.rfile.read(length)
         try:
             body = json.loads(raw.decode('utf-8') or '{}')
-            result = handle_analyze(body)
+            if path == '/analyze':
+                result = handle_analyze(body)
+            else:
+                content = body.get('content')
+                if not content:
+                    raise ValueError('缺少压缩包内容')
+                zip_bytes = base64.b64decode(content)
+                if path == '/batch/preview':
+                    result = build_preview(zip_bytes)
+                else:
+                    r = generate_report(zip_bytes, body.get('filename') or '')
+                    result = {
+                        'filename': r['filename'],
+                        'filled': r['filled'],
+                        'skipped': r['skipped'],
+                        'content': base64.b64encode(r['content']).decode('ascii'),
+                    }
             self._send_json(200, result)
         except Exception as e:
             self._send_json(400, {'error': str(e)})
